@@ -168,6 +168,13 @@ uncovered() { # "<change ids>" "<confirmed ids>" -> the uncovered ids, one per l
 is_guard() {
   case "$1" in
     TestWM1DialerStillSetsMarkByDefault) return 0 ;;
+    # WM-37: what reaping terminal pool pods must leave alone -- a Ready buffer, a Running
+    # pod whose node stopped reporting, a terminal pod still allocated -- and a pod named
+    # for deletion twice deleted once. Upstream leaves all of these alone too.
+    TestWM37LeavesReadyBufferAlone) return 0 ;;
+    TestWM37DoesNotDeleteNotReadyRunningPods) return 0 ;;
+    TestWM37KeepsAllocatedTerminalPods) return 0 ;;
+    TestWM37DeletesTerminalPodOnce) return 0 ;;
     # WM-34: a taken address is still an error and nothing serves -- upstream's 200 ms wait
     # caught it too.
     TestWM34PolicyServerStillReportsATakenAddress) return 0 ;;
@@ -580,6 +587,10 @@ copy kubernetes/internal/controller/batchsandbox_pause_preflight_test.go
 # Both use only upstream symbols, so on upstream they compile and fail on behaviour.
 copy kubernetes/internal/utils/expectations/resource_version_expectation_wm20_test.go
 copy kubernetes/internal/controller/batchsandbox_status_stale_view_test.go
+# WM-37: reaping terminal pool pods. The tests drive scalePool and reconcilePool with a fake
+# client and only upstream symbols, so on upstream they compile and fail on what the pool
+# creates and deletes.
+copy kubernetes/internal/controller/pool_terminal_pods_test.go
 # Python: WM-2, WM-4, WM-8, WM-10, WM-11, WM-13, WM-14, WM-15, WM-16, WM-18, WM-19, WM-21, WM-23, WM-24, WM-25, WM-29, WM-30, WM-36.
 copy server/tests/test_validators.py
 copy server/tests/test_config.py

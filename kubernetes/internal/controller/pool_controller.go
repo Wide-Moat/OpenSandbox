@@ -1127,12 +1127,19 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 			return true, nil
 		}
 	}
-	schedulableCnt := int32(len(args.pods))
+	// An idle pod in a terminal phase (its node went away, or its container exited)
+	// can never become Ready, so it can never be allocated. Counting it would let a
+	// pool whose whole buffer died hold total=bufferMax with nothing available and
+	// create nothing, and it would use up the not-ready budget below. Delete it and
+	// leave it out of every count, so its replacement is created in this pass.
+	// (Upstream fixed the same defect in alibaba/OpenSandbox#2658 with the same rules.)
+	livePods, idlePods, terminalNames := splitTerminalIdlePods(pods, args.idlePods)
+	schedulableCnt := int32(len(livePods))
 	totalPodCnt := args.totalPodCnt
 	allocatedCnt := args.allocatedCnt
 	supplyCnt := args.supplyCnt
 	toDeletePods := args.toDeletePods
-	bufferCnt := r.countReadyIdlePods(pods, args.idlePods)
+	bufferCnt := r.countReadyIdlePods(livePods, idlePods)
 
 	// Calculate desired buffer cnt.
 	desiredBufferCnt := desiredBufferCount(bufferCnt, pool.Spec.CapacitySpec.BufferMin, pool.Spec.CapacitySpec.BufferMax)
@@ -1140,20 +1147,21 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 	// Calculate desired schedulable cnt.
 	desiredSchedulableCnt := max(allocatedCnt+supplyCnt+desiredBufferCnt, pool.Spec.CapacitySpec.PoolMin)
 	// Enforce PoolMax: limit new pods based on total running pods (including evicting).
-	maxNewPods := max(pool.Spec.CapacitySpec.PoolMax-totalPodCnt, 0)
+	// A terminal pod holds no slot and is deleted below in this same pass.
+	maxNewPods := max(pool.Spec.CapacitySpec.PoolMax-(totalPodCnt-int32(len(terminalNames))), 0)
 
 	log.Info("Scale pool decision", "pool", pool.Name,
 		"totalPodCnt", totalPodCnt, "schedulableCnt", schedulableCnt,
 		"allocatedCnt", allocatedCnt, "bufferCnt", bufferCnt,
 		"desiredBufferCnt", desiredBufferCnt, "supplyCnt", supplyCnt,
 		"desiredSchedulableCnt", desiredSchedulableCnt, "maxNewPods", maxNewPods,
-		"toDeletePods", len(toDeletePods), "idlePods", len(args.idlePods))
+		"toDeletePods", len(toDeletePods), "idlePods", len(idlePods), "terminalIdlePods", len(terminalNames))
 
 	// Scale-up: create new pods if needed and allowed by PoolMax
 	if desiredSchedulableCnt > schedulableCnt && maxNewPods > 0 {
 		createCnt := min(desiredSchedulableCnt-schedulableCnt, maxNewPods)
 		scaleMaxUnavailable := r.getScaleMaxUnavailable(pool, desiredSchedulableCnt)
-		notReadyCnt := r.countNotReadyPods(pods)
+		notReadyCnt := r.countNotReadyPods(livePods)
 		limitedCreateCnt := scaleMaxUnavailable - notReadyCnt
 		createCnt = max(0, min(createCnt, limitedCreateCnt))
 		if createCnt > 0 {
@@ -1174,11 +1182,22 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 	if desiredSchedulableCnt < schedulableCnt {
 		scaleIn = schedulableCnt - desiredSchedulableCnt
 	}
-	if scaleIn > 0 || len(toDeletePods) > 0 {
-		podsToDelete := r.pickPodsToDelete(pods, args.idlePods, args.toDeletePods, scaleIn)
+	if scaleIn > 0 || len(toDeletePods) > 0 || len(terminalNames) > 0 {
+		podsToDelete := r.pickPodsToDelete(pods, idlePods, toDeletePods, scaleIn)
 		maxDeleteCnt := r.getScaleMaxUnavailable(pool, desiredSchedulableCnt)
 		if int32(len(podsToDelete)) > maxDeleteCnt {
 			podsToDelete = podsToDelete[:maxDeleteCnt]
+		}
+		// maxUnavailable bounds available capacity going away; a terminal pod holds
+		// none, so terminal pods are deleted on top of that budget.
+		budgeted := make(map[string]struct{}, len(podsToDelete))
+		for _, pod := range podsToDelete {
+			budgeted[pod.Name] = struct{}{}
+		}
+		for _, pod := range r.pickPodsToDelete(pods, nil, terminalNames, 0) {
+			if _, ok := budgeted[pod.Name]; !ok {
+				podsToDelete = append(podsToDelete, pod)
+			}
 		}
 		log.Info("Scaling down pool", "pool", pool.Name, "scaleIn", scaleIn, "toDeletePods", len(toDeletePods), "podsToDelete", len(podsToDelete))
 		for _, pod := range podsToDelete {
@@ -1288,6 +1307,42 @@ func (r *PoolReconciler) pickPodsToDelete(pods []*corev1.Pod, idlePodNames []str
 		scaleIn -= 1
 	}
 	return podsToDelete
+}
+
+// splitTerminalIdlePods separates idle pods in a terminal phase (Failed or
+// Succeeded) from the rest. It returns the pods and idle names without them, and
+// the names of the terminal ones. Allocated pods are never split off here: a
+// sandbox that holds a terminal pod is failed and released through its own
+// lifecycle. A pod that is Running but not Ready (its node stopped reporting) is
+// not terminal: it may recover, and Kubernetes' taint eviction removes it if not.
+func splitTerminalIdlePods(pods []*corev1.Pod, idlePodNames []string) ([]*corev1.Pod, []string, []string) {
+	idle := make(map[string]struct{}, len(idlePodNames))
+	for _, name := range idlePodNames {
+		idle[name] = struct{}{}
+	}
+	terminal := make(map[string]struct{})
+	live := make([]*corev1.Pod, 0, len(pods))
+	for _, pod := range pods {
+		_, isIdle := idle[pod.Name]
+		if isIdle && (pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded) {
+			terminal[pod.Name] = struct{}{}
+			continue
+		}
+		live = append(live, pod)
+	}
+	if len(terminal) == 0 {
+		return pods, idlePodNames, nil
+	}
+	liveIdle := make([]string, 0, len(idlePodNames))
+	terminalNames := make([]string, 0, len(terminal))
+	for _, name := range idlePodNames {
+		if _, dead := terminal[name]; dead {
+			terminalNames = append(terminalNames, name)
+			continue
+		}
+		liveIdle = append(liveIdle, name)
+	}
+	return live, liveIdle, terminalNames
 }
 
 func desiredBufferCount(readyBufferCnt, bufferMin, bufferMax int32) int32 {
