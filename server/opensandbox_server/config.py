@@ -835,6 +835,10 @@ class StorageConfig(BaseModel):
     )
 
 
+# Mounted into every pod that uses its service account.
+SERVICE_ACCOUNT_NAMESPACE_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+
+
 class WarmPoolConfig(BaseModel):
     """A pool of sandbox pods started before their holder is known (WM-29).
 
@@ -858,6 +862,23 @@ class WarmPoolConfig(BaseModel):
             "Resolve a home name to the warm home claimed under it (the home-alias label). "
             "On whenever `enabled` is; keep it on after switching the pool off, or homes "
             "claimed while it ran are no longer found by their name."
+        ),
+    )
+    retire: bool = Field(
+        default=False,
+        description=(
+            "WM-38: with `enabled` off, drain and delete the Pool `name` in `namespace` that a "
+            "server wrote while the pool was on. Says that this Pool is this installation's: a "
+            "server cannot tell from the Pool alone. No effect while `enabled` is on."
+        ),
+    )
+    installation: Optional[str] = Field(
+        default=None,
+        pattern=r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
+        description=(
+            "WM-38: names this installation in the mark a server with the pool on keeps on the "
+            "Pool. Used only where the server's pod has no service account namespace mounted, "
+            "which names it otherwise; `retire` is refused with neither."
         ),
     )
     name: str = Field(
@@ -935,9 +956,25 @@ class WarmPoolConfig(BaseModel):
         ),
     )
 
+    def identity(self) -> Optional[str]:
+        """What names this installation, the same in all its pods and rollouts, or None. Never
+        the host's name: in a container that is the pod's, and changes with it."""
+        try:
+            with open(SERVICE_ACCOUNT_NAMESPACE_FILE, encoding="utf-8") as handle:
+                namespace = handle.read().strip()
+        except OSError:
+            namespace = ""
+        return namespace or self.installation
+
     @model_validator(mode="after")
     def _validate(self) -> "WarmPoolConfig":
         if not self.enabled:
+            if self.retire and self.identity() is None:
+                raise ValueError(
+                    "warm_pool.retire requires warm_pool.installation where the server has no service "
+                    f"account namespace ({SERVICE_ACCOUNT_NAMESPACE_FILE}): without a name of its own it "
+                    "cannot tell its Pool from another installation's."
+                )
             return self
         self.resolve_claimed_homes = True
         if not self.image:
@@ -1740,6 +1777,10 @@ class AppConfig(BaseModel):
             and (self.kubernetes.workload_provider or "").lower() != "batchsandbox"
         ):
             raise ValueError("kubernetes.wait_for_execd requires workload_provider=batchsandbox.")
+        if self.warm_pool.enabled or self.warm_pool.retire:
+            # kubernetes.namespace is only a fallback then: a Pool looked for there is never found.
+            if self.tenants is not None and not self.warm_pool.namespace:
+                raise ValueError("warm_pool.namespace is required with a tenant provider.")
         if self.warm_pool.enabled:
             if (
                 self.runtime.type != "kubernetes"
@@ -1749,8 +1790,6 @@ class AppConfig(BaseModel):
                 raise ValueError("warm_pool requires Kubernetes with workload_provider=batchsandbox.")
             if self.egress is None or not self.egress.image:
                 raise ValueError("warm_pool requires [egress] with an image: every warm pod carries the sidecar.")
-            if self.tenants is not None and not self.warm_pool.namespace:
-                raise ValueError("warm_pool.namespace is required with a tenant provider.")
             if self.runtime.execd_run_as_init:
                 # bootstrap.sh starts the entrypoint at boot, with the pool's environment;
                 # execd-as-init would leave it unstarted after a runtime init that keeps it.

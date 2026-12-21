@@ -381,20 +381,73 @@ one chat's sandbox at once) can leave both homes; the name then resolves to the 
 `runtime.execd_run_as_init` must be off: the entrypoint starts at boot with the pool's
 environment.
 
+Switched off, the Pool stays until it is removed: a server wrote it, and nothing else owns it.
+With `enabled = false` and `retire = true` (WM-38) the server removes the Pool `name` in
+`namespace` (falling back to `kubernetes.namespace`), so keep both set. One step per
+`reconcile_interval_seconds`:
+
+1. Watch. A server with the pool on renews the Pool's `opensandbox.io/warm-pool-kept` annotation
+   every interval; while it keeps changing the Pool is left alone. It must stand still for three
+   intervals (the longer of this server's and the writer's), 3 minutes by default, so replicas with
+   the pool on and off do not undo each other during a rollout. The mark names the installation that
+   wrote it: the namespace of the server's service account, mounted into its pod, or `installation`
+   where that is not mounted. Another installation's mark is never waited out: its server may be
+   there and only failing to renew. With neither name, `retire = true` is refused at load; a server
+   with the pool on starts and writes a mark without a name, which no server takes. There, set
+   `installation` while the pool is still on, then switch it off. A server older than WM-38 writes no
+   mark: update the image first, then switch the pool off.
+2. Drain. `bufferMin`, `bufferMax` and `poolMin` go to 0: idle pods and their empty homes go,
+   claimed pods are running sandboxes and stay until those end.
+3. Delete, on a later read, once the controller has observed the drained spec
+   (`status.observedGeneration`), `status.total` and `status.allocated` are both 0, and no
+   BatchSandbox in the namespace has `spec.poolRef` naming the Pool. A Pool whose controller reports
+   no status is drained and kept. Deleting a Pool deletes its claimed pods too, and
+   `status.allocated` alone lags behind a claim.
+
+A Pool without the `opensandbox.io/warm-pool-template-sha256` annotation was not written by a server
+and is left alone. Claimed homes are not touched. Set `retire` only for a Pool that belongs to this
+installation: two installations must not share `namespace` and `name`. The server needs `get`,
+`patch`, `delete` on `pools` and `list` on `batchsandboxes` there; with the pool on it needs `get`,
+`create`, `update` on `pools`, and `update` also renews the mark.
+
+| Log line | Meaning |
+|---|---|
+| `warm pool <ns>/<name> is switched off here: watching whether another server still keeps it` | Step 1. It takes three intervals of an unchanged mark, read without a gap: after a failed read the watch starts again. If nothing follows, a server with the pool on still runs. |
+| `warm pool <ns>/<name> draining: the pool is switched off` | Step 2; it then waits for the pods to go. |
+| `warm pool <ns>/<name> drained, waiting: total=<n> allocated=<m>, controller at generation <x> of <y>` | Nothing idle is kept any more. `allocated` sandboxes still run and end by themselves; if the numbers never move, or `<x>` stays below `<y>`, look at the pool controller. |
+| `warm pool <ns>/<name> not removed yet: <n> BatchSandbox(es) still name it` | Sandboxes made from the pool still exist; it is deleted after them. |
+| `warm pool <ns>/<name> deleted: the pool is switched off` | Done, but for the Secret (below). |
+| `warm pool <ns>/<name> not found: nothing to remove` | There is no such Pool: already removed, or `name` or `namespace` is not what it was while the pool was on. |
+| `warm pool <ns>/<name> not removed: kept by installation <installation>` | Another installation's Pool, named by its server's namespace or `installation`. Switch it off there. If that installation is gone, turn the pool on here, which takes the mark over, then off again. |
+| `warm pool <ns>/<name> not removed: kept by a server that does not name its installation` | A server with the pool on has neither name. If it is yours, set `installation`, turn the pool on until it has marked the Pool again, then off. |
+| `warm pool <ns>/<name> not removed: no opensandbox server wrote it` | The annotation is missing. Delete it by hand if it is yours. |
+| `warm pool removal refused: the Pool changed since it was read; retrying` | A write came in between (409). Normal; the next interval starts from a new read. |
+| `warm pool removal failed: <error>` | Every interval until fixed; a 403 means the server's Role lacks one of the verbs above. |
+
+The Secret `egress_key_secret_name`, which a server made while the pool was on, stays: deleting it
+would need a permission on Secrets the server has no other use for. Delete it by hand once the Pool is
+deleted and nothing in the namespace refers to it. A sandbox paused after it came from the pool no
+longer names the Pool, but its saved pod template still reads the Secret and needs it to resume, so
+`kubectl -n <ns> get pods,batchsandboxes,sandboxsnapshots -o yaml | grep <secret name>` must print
+nothing. Switching the pool on again makes a new Secret.
+
 Refused at load: `warm_pool requires Kubernetes with workload_provider=batchsandbox.`,
 `warm_pool requires [egress] with an image: every warm pod carries the sidecar.`,
-`warm_pool.namespace is required with a tenant provider.`, `warm_pool.image is required when
+`warm_pool.namespace is required with a tenant provider.` (also with `retire`), `warm_pool.image is required when
 warm_pool.enabled`, `warm_pool.entrypoint must not be empty`, `warm_pool.name must be a short DNS
 label`, `warm_pool.pool_max must be at least warm_pool.size`, `warm_pool requires
-runtime.execd_run_as_init = false.`. The response carries
+runtime.execd_run_as_init = false.`, `warm_pool.retire requires warm_pool.installation where the
+server has no service account namespace (...)`. The response carries
 `extensions["opensandbox.extensions.warm-claimed"] = "true"`.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `enabled` | bool | `false` | Keep the pool and claim from it. |
 | `resolve_claimed_homes` | bool | `false` (forced on with `enabled`) | Resolve a home name to the warm home claimed under it. Keep it on after switching the pool off. |
+| `retire` | bool | `false` | With `enabled` off, drain and delete the Pool `name` in `namespace` (WM-38, above). No effect with `enabled` on. |
+| `installation` | string | none | Names this installation in the Pool's kept mark where the server's pod has no service account namespace mounted, which is used otherwise (WM-38). A DNS label. |
 | `name` | string | `osb-warm` | Pool name; pods are `<name>-<suffix>`, homes `<pod>-<home_volume_name>`. |
-| `namespace` | string | none | The pool's namespace; required with a tenant provider. |
+| `namespace` | string | none | The pool's namespace; required with a tenant provider, also with `retire`. With `retire`, where the Pool is removed from. |
 | `size` | int | `3` | Warm pods kept ready. |
 | `pool_max` | int | `24` | Controller ceiling for warm plus handed-out pods. |
 | `image`, `entrypoint`, `resource_limits`, `resource_requests` | | | What a matching create must ask for. |
@@ -403,7 +456,7 @@ runtime.execd_run_as_init = false.`. The response carries
 | `egress_key_secret_name` | string | `opensandbox-warm-pool-egress-key` | The Secret (key `key`) the sidecars derive their tokens from; made by the server. |
 | `claim_prestart`, `claim_prestart_timeout_seconds` | list, int | `[]`, `5` | Hook execd runs at the claim, with the create's env. |
 | `claim_timeout_seconds` | float | `3.0` | Budget for one claim before going cold. WM-33: no claim is made, and the create goes cold at once, when the Pool's `status.available` (ready, unallocated pods; each read has a 1 s request timeout and a 1.5 s overall bound, and a read that overlapped an allocation is taken once more, so this check adds at most about 3 s before the claim's own budget starts) less this server's claims not yet allocated is zero. It logs `warm pool <name>: cold create, no free pod (available=<n>, claims in flight=<m>)` -- no claim object exists for such a create, unlike `claim of no pod ... failed after ...: <cause>`, which is a claim that was made and failed before a pod was handed to it (out of budget, the pool reporting no ready pod, or an API error: the cause follows the colon). An unreadable Pool is asked as before. |
-| `reconcile_interval_seconds` | float | `60` | How often the Pool is compared with the rendering. |
+| `reconcile_interval_seconds` | float | `60` | How often the Pool is compared with the rendering and marked as kept; with `retire`, how often it is checked for draining and removal (WM-38). |
 | `refill_max_starting` | int | unset | WM-35: at most this many pool pods starting (not yet Ready) at once, written as the Pool's `scaleStrategy.maxUnavailable`. A refill competes for CPU with the claims that emptied the pool: on a prod room of 16 against a pool of 16 (2026-10-18) the controller started its default 8 at once while the 16 claimed pods mounted their trees, and the node sat at 6-30 % idle. Unset keeps the controller's default, 25 % of the desired pods. A lower value refills more slowly: a burst right after a room finds fewer warm pods. |
 
 ## `[storage]`

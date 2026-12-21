@@ -168,6 +168,10 @@ uncovered() { # "<change ids>" "<confirmed ids>" -> the uncovered ids, one per l
 is_guard() {
   case "$1" in
     TestWM1DialerStillSetsMarkByDefault) return 0 ;;
+    # WM-38: what removing a switched-off pool must leave alone -- a Pool no server
+    # wrote, and a cluster with no Pool at all. Upstream touches neither either.
+    test_wm38_a_pool_this_server_did_not_write_is_left_alone) return 0 ;;
+    test_wm38_with_no_pool_a_switched_off_server_writes_nothing) return 0 ;;
     # WM-37: what reaping terminal pool pods must leave alone -- a Ready buffer, a Running
     # pod whose node stopped reporting, a terminal pod still allocated -- and a pod named
     # for deletion twice deleted once. Upstream leaves all of these alone too.
@@ -616,6 +620,10 @@ copy server/tests/k8s/test_wm25_seed_secret_behaviour.py
 # WM-29: the warm claim, configured through a key upstream's AppConfig ignores and reached only
 # through create_sandbox; upstream creates cold, so nothing is claimed or pushed.
 copy server/tests/k8s/test_wm29_warm_pool_behaviour.py
+# WM-38: a switched-off pool removed by a server told to retire it, reached through the constructor
+# and start_warm_pool, against a dict behind the custom-objects API. Upstream has no
+# start_warm_pool: it writes no Pool when on and removes none when off.
+copy server/tests/k8s/test_wm38_warm_pool_retire_behaviour.py
 # WM-30: execd asked directly; upstream returns at the first Running/Allocated without asking.
 # WM-32 (same file): a Pending BatchSandbox with an address is asked too; upstream waits for the
 # phase to move and ends in the test's 504.
