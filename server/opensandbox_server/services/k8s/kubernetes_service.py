@@ -26,7 +26,7 @@ import logging
 import math
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Union
 
 import httpx
 from fastapi import HTTPException, status
@@ -227,7 +227,7 @@ class KubernetesSandboxService(K8sDiagnosticsMixin, SandboxService, ExtensionSer
             f"KubernetesSandboxService initialized: "
             f"namespace={self.namespace}, execd_image={self.execd_image}"
         )
-        self._warm_pool: Optional[warm_pool.WarmPoolReconciler] = None
+        self._warm_pool: Optional[Union[warm_pool.WarmPoolReconciler, warm_pool.WarmPoolRetirer]] = None
         self._warm_revision_value: Optional[str] = None
         # WM-33: warm claims this server has started and that hold no pod yet, and how many
         # have been handed one since the server started.
@@ -237,6 +237,9 @@ class KubernetesSandboxService(K8sDiagnosticsMixin, SandboxService, ExtensionSer
             self._warm_pool = warm_pool.WarmPoolReconciler(
                 lambda: self.workload_provider, self.k8s_client, self.app_config, self.execd_image
             )
+        elif self.app_config.warm_pool.retire:
+            # WM-38: switched off, and told that the Pool left behind is this installation's.
+            self._warm_pool = warm_pool.WarmPoolRetirer(self.k8s_client, self.app_config)
 
     def _warm_revision(self) -> str:
         if self._warm_revision_value is None:
@@ -251,7 +254,8 @@ class KubernetesSandboxService(K8sDiagnosticsMixin, SandboxService, ExtensionSer
         super().close()
 
     def start_warm_pool(self) -> None:
-        """Begin keeping the warm pool (WM-29). Called once the app is serving."""
+        """Begin keeping the warm pool (WM-29), or removing it when told to (`retire`, WM-38).
+        Called once the app is serving."""
         if self._warm_pool is not None:
             self._warm_pool.start()
 

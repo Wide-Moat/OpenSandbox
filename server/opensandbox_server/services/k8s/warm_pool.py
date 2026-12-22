@@ -63,6 +63,8 @@ from opensandbox_server.services.k8s.workload_provider import EgressWorkloadSett
 
 logger = logging.getLogger(__name__)
 
+BATCHSANDBOX_PLURAL = "batchsandboxes"
+
 # The create opts in by naming the pool. Any other value, or none, is a cold create.
 WARM_POOL_EXTENSION = "opensandbox.extensions.warm-pool"
 # Set by the server on a sandbox it served from the pool; a caller's own value is dropped.
@@ -83,6 +85,11 @@ WARM_CLAIMED_AT_ANNOTATION = "opensandbox.io/warm-claimed-at"
 # claimed -- after a configuration change the controller replaces idle pods gradually.
 WARM_TEMPLATE_LABEL = "opensandbox.io/warm-pool-template"
 TEMPLATE_HASH_ANNOTATION = "opensandbox.io/warm-pool-template-sha256"
+# On the Pool, renewed every interval by each server that has it switched on (WM-38):
+# "<installation>/<RFC 3339>/<seconds>", the mark holding for that many seconds. A server told
+# to retire the Pool leaves it alone while the mark keeps moving, and for good when the mark is
+# another installation's or names none.
+KEPT_ANNOTATION = "opensandbox.io/warm-pool-kept"
 
 EGRESS_PORT = 18080
 EGRESS_TOKEN_KEY_ENV = "OPENSANDBOX_EGRESS_TOKEN_KEY"
@@ -374,6 +381,27 @@ def _make_warm(template: Dict[str, Any], cfg: WarmPoolConfig) -> None:
         )
 
 
+def _keep_seconds(cfg: WarmPoolConfig) -> float:
+    """How long a Pool counts as kept after its last mark: three missed intervals."""
+    return 3 * cfg.reconcile_interval_seconds
+
+
+def _kept_mark(cfg: WarmPoolConfig) -> str:
+    now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    return f"{cfg.identity() or ''}/{now}/{_keep_seconds(cfg):g}"
+
+
+def _kept_by(mark: str) -> str:
+    return mark.partition("/")[0]
+
+
+def _kept_for(mark: Optional[str]) -> float:
+    try:
+        return float((mark or "").rpartition("/")[2])
+    except ValueError:
+        return 0.0
+
+
 class WarmPoolReconciler:
     """Keeps the Pool equal to what this server would render. Idempotent, so every replica
     may run it; a replace carries the resourceVersion read, so two replicas cannot
@@ -390,6 +418,7 @@ class WarmPoolReconciler:
     def reconcile_once(self) -> str:
         cfg = self._config.warm_pool
         manifest = render_pool(self._provider(), self._config, self._execd_image)
+        manifest["metadata"]["annotations"][KEPT_ANNOTATION] = _kept_mark(cfg)
         namespace = manifest["metadata"]["namespace"]
         # Before the Pool: a warm pod whose Secret does not exist does not start.
         egress_key(self._k8s, namespace, cfg)
@@ -412,6 +441,20 @@ class WarmPoolReconciler:
         # way, says whether anyone edited it since -- an edit that kept the annotation (and the
         # template's revision label) would otherwise pass every later look and every claim.
         if live_hash == want and _spec_digest(live.get("spec") or {}) == _spec_digest(manifest["spec"]):
+            # The object as read, with the mark moved: the spec is the same, so the generation
+            # stays and the controller is not woken. A replace, not a patch: `update` is what
+            # keeping the Pool already needs.
+            live["metadata"]["annotations"][KEPT_ANNOTATION] = _kept_mark(cfg)
+            live.pop("status", None)
+            try:
+                api.replace_namespaced_custom_object(
+                    OPENSANDBOX_API_GROUP, OPENSANDBOX_API_VERSION, namespace, POOL_PLURAL, cfg.name, live
+                )
+            except Exception as exc:  # noqa: BLE001
+                # Written since it was read, by the controller or by another replica renewing
+                # the same mark; the next interval renews it.
+                if getattr(exc, "status", None) != 409:
+                    raise
             return "unchanged"
         manifest["metadata"]["resourceVersion"] = live["metadata"]["resourceVersion"]
         api.replace_namespaced_custom_object(
@@ -431,6 +474,173 @@ class WarmPoolReconciler:
     def start(self) -> None:
         if self._thread is None:
             self._thread = threading.Thread(target=self._run, name="warm-pool", daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+
+class WarmPoolRetirer:
+    """WM-38: with `enabled = false` and `retire = true`, removes the Pool a server wrote while
+    the pool was on. The Pool is a server's to write and carries no owner and no GitOps label,
+    so nothing else ever removes it.
+
+    Whose Pool it is. The template annotation proves only that SOME server wrote it, so the
+    configuration has to say this one is this installation's (`retire`), and nobody may still
+    be keeping it: a server with the pool on renews KEPT_ANNOTATION every interval, and this
+    one acts only after watching the mark stand still for as long as it holds. That keeps an
+    old replica with the pool on and a new one with it off from undoing each other during a
+    rollout, in either direction. A Pool from a server older than the mark is watched for
+    three intervals and then taken. No clocks are compared, only changes seen.
+
+    A mark that stands still may also be a keeper whose renewals fail, which looks the same
+    from here. So the mark names its installation, and only this installation's own is ever
+    taken: another's, or one that names none, keeps the Pool however old it is. For its own, `retire` in this
+    configuration is the statement that the pool is off.
+
+    What it may delete. Pool pods stay owned by the Pool after a claim, so deleting the Pool
+    kills every running sandbox made from it. The controller writes a claim on the
+    BatchSandbox first and into the Pool's status only at the end of the pass, or not at all
+    when scaling fails, so `status.allocated == 0` does not prove there is no claim, nor would
+    the Pool's resourceVersion have moved. So:
+
+    1. drain: buffer and poolMin to 0. Idle pods go, with their empty homes; claimed ones stay.
+    2. on a later read, with the controller having observed the drained spec and reporting no
+       pod at all (total and allocated 0), list the BatchSandboxes: any that names this Pool,
+       allocated or not, refuses the delete.
+    3. delete with the uid and resourceVersion of that read as preconditions; a Pool written
+       since answers 409 and the next pass starts from what it then reads.
+
+    A claim made after the list has no pod to lose: the Pool had none, and one started for it
+    would have to boot first. It fails and its create goes cold.
+    """
+
+    def __init__(self, k8s_client: Any, app_config: AppConfig) -> None:
+        self._k8s = k8s_client
+        self._config = app_config
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        # What was last seen of the Pool's keeper -- (uid, mark) -- and since when.
+        self._seen: Optional[tuple[Any, Any]] = None
+        self._seen_since = 0.0
+        self._read_at = 0.0
+        self._said: Optional[str] = None
+
+    def _say(self, message: str) -> None:
+        """Logged when it changes, not every interval."""
+        if message != self._said:
+            self._said = message
+            logger.info(message)
+
+    def _still_kept(self, metadata: Dict[str, Any]) -> bool:
+        mark = (metadata.get("annotations") or {}).get(KEPT_ANNOTATION)
+        seen = (metadata.get("uid"), mark)
+        now = time.monotonic()
+        # Time in which the Pool was not read is not time it was watched (a failed read, or a
+        # process that stood still): its keeper may have been cut off as well.
+        gap = now - self._read_at > max(2 * self._config.warm_pool.reconcile_interval_seconds, 10)
+        self._read_at = now
+        if gap or seen != self._seen:
+            self._seen, self._seen_since = seen, now
+        return now - self._seen_since < max(_keep_seconds(self._config.warm_pool), _kept_for(mark))
+
+    def retire_once(self) -> str:
+        cfg = self._config.warm_pool
+        namespace = cfg.namespace or self._config.kubernetes.namespace
+        where = f"warm pool {namespace}/{cfg.name}"
+        api = self._k8s.get_custom_objects_api()
+        try:
+            live = api.get_namespaced_custom_object(
+                OPENSANDBOX_API_GROUP, OPENSANDBOX_API_VERSION, namespace, POOL_PLURAL, cfg.name
+            )
+        except Exception as exc:  # noqa: BLE001
+            if getattr(exc, "status", None) == 404:
+                self._seen = None
+                self._say(f"{where} not found: nothing to remove")
+                return "absent"
+            self._seen = None
+            raise
+        metadata = live.get("metadata") or {}
+        if TEMPLATE_HASH_ANNOTATION not in (metadata.get("annotations") or {}):
+            self._say(f"{where} not removed: no opensandbox server wrote it")
+            return "foreign"
+        if metadata.get("deletionTimestamp"):
+            return "deleting"
+        mark = (metadata.get("annotations") or {}).get(KEPT_ANNOTATION)
+        if mark and (not _kept_by(mark) or _kept_by(mark) != self._config.warm_pool.identity()):
+            keeper = _kept_by(mark)
+            self._say(
+                f"{where} not removed: kept by "
+                + (f"installation {keeper}" if keeper else "a server that does not name its installation")
+            )
+            return "kept"
+        if self._still_kept(metadata):
+            self._say(f"{where} is switched off here: watching whether another server still keeps it")
+            return "watching"
+        capacity = (live.get("spec") or {}).get("capacitySpec") or {}
+        if any(capacity.get(k) != 0 for k in ("bufferMin", "bufferMax", "poolMin")):
+            api.patch_namespaced_custom_object(
+                OPENSANDBOX_API_GROUP,
+                OPENSANDBOX_API_VERSION,
+                namespace,
+                POOL_PLURAL,
+                cfg.name,
+                {
+                    # In a merge patch this is a precondition: a Pool rewritten since is a 409.
+                    "metadata": {"resourceVersion": metadata.get("resourceVersion")},
+                    "spec": {"capacitySpec": {"bufferMin": 0, "bufferMax": 0, "poolMin": 0}},
+                },
+            )
+            self._say(f"{where} draining: the pool is switched off")
+            return "draining"
+        status = live.get("status") or {}
+        observed, generation = status.get("observedGeneration"), metadata.get("generation")
+        if (
+            observed is None
+            or generation is None
+            or observed < generation
+            or status.get("total") != 0
+            or status.get("allocated") != 0
+        ):
+            self._say(
+                f"{where} drained, waiting: total={status.get('total')} allocated={status.get('allocated')}, "
+                f"controller at generation {observed} of {generation}"
+            )
+            return "draining"
+        claims = api.list_namespaced_custom_object(
+            OPENSANDBOX_API_GROUP, OPENSANDBOX_API_VERSION, namespace, BATCHSANDBOX_PLURAL
+        )["items"]
+        holding = sum(1 for claim in claims if (claim.get("spec") or {}).get("poolRef") == cfg.name)
+        if holding:
+            self._say(f"{where} not removed yet: {holding} BatchSandbox(es) still name it")
+            return "claimed"
+        api.delete_namespaced_custom_object(
+            OPENSANDBOX_API_GROUP,
+            OPENSANDBOX_API_VERSION,
+            namespace,
+            POOL_PLURAL,
+            cfg.name,
+            body={"preconditions": {"uid": metadata.get("uid"), "resourceVersion": metadata.get("resourceVersion")}},
+        )
+        self._say(f"{where} deleted: the pool is switched off")
+        return "deleted"
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.retire_once()
+            except Exception as exc:  # noqa: BLE001 - a Pool it cannot remove stays, as before
+                if getattr(exc, "status", None) == 409:
+                    logger.info("warm pool removal refused: the Pool changed since it was read; retrying")
+                else:
+                    logger.warning("warm pool removal failed: %s", exc)
+            self._stop.wait(self._config.warm_pool.reconcile_interval_seconds)
+
+    def start(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name="warm-pool-retire", daemon=True)
             self._thread.start()
 
     def stop(self) -> None:
