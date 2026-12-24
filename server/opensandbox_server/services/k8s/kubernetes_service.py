@@ -26,6 +26,7 @@ import logging
 import math
 import time
 from datetime import datetime, timezone
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, Callable, Dict, Optional, Union
 
 import httpx
@@ -148,6 +149,15 @@ _TERMINATING_PVC_WAIT_SECONDS = 30.0
 _TERMINATING_PVC_POLL_SECONDS = 0.2
 
 
+def _probe_delay(asked_for: float) -> float:
+    """The pause before execd is asked again, *asked_for* seconds after the first time (WM-39).
+
+    50 ms for the first second, which is when nearly every execd comes up; then a tenth of
+    the time already waited, so a slow start is noticed at most 10% late, up to one second.
+    """
+    return 0.05 if asked_for < 1.0 else min(1.0, asked_for / 10)
+
+
 def _is_terminating(obj: Any) -> bool:
     """True when the object carries a deletionTimestamp (the client gives a datetime)."""
     stamp = getattr(getattr(obj, "metadata", None), "deletion_timestamp", None)
@@ -227,6 +237,7 @@ class KubernetesSandboxService(K8sDiagnosticsMixin, SandboxService, ExtensionSer
             f"KubernetesSandboxService initialized: "
             f"namespace={self.namespace}, execd_image={self.execd_image}"
         )
+        self._probe_client: Optional[httpx.AsyncClient] = None
         self._warm_pool: Optional[Union[warm_pool.WarmPoolReconciler, warm_pool.WarmPoolRetirer]] = None
         self._warm_revision_value: Optional[str] = None
         # WM-33: warm claims this server has started and that hold no pod yet, and how many
@@ -464,6 +475,7 @@ class KubernetesSandboxService(K8sDiagnosticsMixin, SandboxService, ExtensionSer
         pool_capacity_blocked_seconds = 0.0
         # When pod_admission_refusal was last asked; -inf so the first pending poll asks.
         last_refusal_check = float("-inf")
+        probing_since: Optional[float] = None
         if pool_acquisition_timeout_seconds is None:
             pool_acquisition_timeout_seconds = float(timeout_seconds)
         effective_pool_acquisition_timeout_seconds = min(
@@ -592,21 +604,26 @@ class KubernetesSandboxService(K8sDiagnosticsMixin, SandboxService, ExtensionSer
                             return workload
                         # WM-30: Running/Allocated is the pod's view, and Allocated is not
                         # even Ready. What the caller does next is talk to execd, so the
-                        # answer waits for execd itself -- asked directly, every 50 ms,
-                        # instead of the kubelet's 1 s startup probe and the status write
-                        # behind it. WM-32: the workload is re-read once per poll interval,
-                        # not on every probe -- a burst of creates would otherwise be twenty
-                        # GETs a second each against the API server.
-                        probe_until = time.monotonic() + max(poll_interval_seconds, 0.05)
+                        # answer waits for execd itself -- asked directly instead of
+                        # through the kubelet's 1 s startup probe and the status write
+                        # behind it, at the pace of _probe_delay (WM-39). WM-32: the
+                        # workload is re-read once per poll interval, not on every probe --
+                        # a burst of creates would otherwise be twenty GETs a second each
+                        # against the API server.
+                        now = time.monotonic()
+                        if probing_since is None:
+                            probing_since = now
+                        reread_at = now + max(poll_interval_seconds, 0.05)
                         while True:
                             if await self._sandbox_answers(workload):
                                 return workload
-                            if (
-                                time.monotonic() >= probe_until
-                                or time.monotonic() - start_time >= timeout_seconds
-                            ):
+                            now = time.monotonic()
+                            left = timeout_seconds - (now - start_time)
+                            if left <= 0:
                                 break
-                            await asyncio.sleep(0.05)
+                            await asyncio.sleep(min(_probe_delay(now - probing_since), left))
+                            if time.monotonic() >= reread_at:
+                                break
                         continue
                     if _is_unschedulable_status(status_info):
                         raise HTTPException(
@@ -731,15 +748,38 @@ class KubernetesSandboxService(K8sDiagnosticsMixin, SandboxService, ExtensionSer
         urls = [f"http://{host}:{EXECD_PORT}/ping"]
         if annotations.get(SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY):
             urls.append(f"http://{host}:18080/healthz")
+        client = self._shared_probe_client()
         try:
-            async with httpx.AsyncClient(timeout=0.5, trust_env=False) as client:
-                for url in urls:
-                    response = await client.get(url)
-                    if response.status_code != 200:
-                        return False
+            for url in urls:
+                response = await client.get(url)
+                if response.status_code != 200:
+                    return False
         except httpx.HTTPError:
             return False
         return True
+
+    def _shared_probe_client(self) -> httpx.AsyncClient:
+        """The one client every readiness probe goes through (WM-39).
+
+        Building a client loads the TLS trust store: about 16 ms of CPU on the event loop,
+        which one per probe made a third of a core for each starting sandbox. What is shared
+        between sandboxes is the client, and nothing a sandbox said: no connection outlives
+        its probe (a pod address is reused by the next pod) and no cookie is kept.
+        """
+        if self._probe_client is None:
+            self._probe_client = httpx.AsyncClient(
+                timeout=0.5,
+                trust_env=False,
+                limits=httpx.Limits(max_connections=None, max_keepalive_connections=0),
+                cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=())),
+            )
+        return self._probe_client
+
+    async def aclose(self) -> None:
+        """Close the shared probe client (WM-39)."""
+        client, self._probe_client = self._probe_client, None
+        if client is not None:
+            await client.aclose()
 
     @staticmethod
     def _pool_capacity_exhausted_error(

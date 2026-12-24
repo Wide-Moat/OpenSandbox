@@ -54,6 +54,10 @@ class CompositeSandboxService(SandboxService, ExtensionService):
         self._fsb.close()
         self._kubernetes.close()
 
+    async def aclose(self) -> None:
+        """WM-39: the shared readiness-probe client belongs to the Kubernetes backend."""
+        await self._kubernetes.aclose()
+
     def start_warm_pool(self) -> None:
         """WM-29: the warm pool belongs to the Kubernetes backend."""
         self._kubernetes.start_warm_pool()
