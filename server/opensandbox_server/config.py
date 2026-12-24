@@ -757,7 +757,8 @@ class KubernetesRuntimeConfig(BaseModel):
         description=(
             "WM-30: a create answers only once execd answers /ping on the pod's address "
             "(and the egress sidecar /healthz when there is one), asked by the server every "
-            "50 ms -- not when the workload reports Running or Allocated. Needs the server "
+            "50 ms for a second and then less and less often, down to once a second -- not "
+            "when the workload reports Running or Allocated. Needs the server "
             "to reach the sandbox namespace on 44772 and 18080."
         ),
     )

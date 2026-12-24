@@ -208,6 +208,7 @@ async def lifespan(app: FastAPI):
     if consumer is not None:
         await consumer.stop()
     shutdown_otel_metrics()
+    await sandbox_service.aclose()
     sandbox_service.close()
     snapshot_service.close()
     close_snapshot_repository()

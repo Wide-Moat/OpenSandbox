@@ -53,6 +53,9 @@ class SandboxService(ABC):
     def close(self) -> None:
         """Release service-owned background readers and connections."""
 
+    async def aclose(self) -> None:
+        """Release what the service holds on the event loop (WM-39); nothing by default."""
+
     @staticmethod
     def generate_sandbox_id() -> str:
         """
