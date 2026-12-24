@@ -51,6 +51,7 @@ from typing import Callable, Dict, List, Optional
 
 import httpx
 
+from opensandbox_server.http_cookies import no_cookies
 from opensandbox_server.tenants.models import TenantEntry
 from opensandbox_server.tenants.provider import TenantProviderOutage, TenantProviderUnavailable
 
@@ -218,7 +219,7 @@ class HTTPTenantProvider:
                 f"HTTP tenant endpoint is not HTTPS ({self._config.endpoint}). "
                 "API keys will be transmitted in cleartext."
             )
-        self._client = httpx.Client(timeout=self._config.timeout_seconds)
+        self._client = httpx.Client(timeout=self._config.timeout_seconds, cookies=no_cookies())
         self._ready = True
         logger.info(f"HTTP tenant provider started, endpoint={self._config.endpoint}")
 

@@ -26,7 +26,6 @@ import logging
 import math
 import time
 from datetime import datetime, timezone
-from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, Callable, Dict, Optional, Union
 
 import httpx
@@ -39,6 +38,7 @@ from opensandbox_server.extensions import (
     extract_extensions_from_mapping,
 )
 from opensandbox_server.extensions.keys import ACCESS_RENEW_EXTEND_SECONDS_METADATA_KEY
+from opensandbox_server.http_cookies import no_cookies
 from opensandbox_server.api.schema import (
     CreateSandboxRequest,
     CreateSandboxResponse,
@@ -771,7 +771,7 @@ class KubernetesSandboxService(K8sDiagnosticsMixin, SandboxService, ExtensionSer
                 timeout=0.5,
                 trust_env=False,
                 limits=httpx.Limits(max_connections=None, max_keepalive_connections=0),
-                cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=())),
+                cookies=no_cookies(),
             )
         return self._probe_client
 
