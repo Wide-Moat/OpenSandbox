@@ -20,6 +20,7 @@ import hmac
 import logging
 import posixpath
 from collections.abc import AsyncIterator, Iterator, Mapping
+from enum import Enum, auto
 from typing import Optional
 from urllib.parse import quote, unquote, urlsplit
 
@@ -37,7 +38,7 @@ from websockets.frames import EXTERNAL_CLOSE_CODES, CloseCode
 from websockets.typing import Origin
 
 from opensandbox_server.api import lifecycle
-from opensandbox_server.config import get_config
+from opensandbox_server.config import TenantsConfig, get_config
 from opensandbox_server.api.schema import Endpoint
 from opensandbox_server.middleware.auth import SANDBOX_API_KEY_HEADER
 from opensandbox_server.services.constants import (
@@ -48,7 +49,7 @@ from opensandbox_server.services.constants import (
 )
 from opensandbox_server.tenants.context import get_current_tenant, set_current_tenant
 from opensandbox_server.tenants.models import TenantEntry
-from opensandbox_server.tenants.provider import TenantProviderUnavailable
+from opensandbox_server.tenants.provider import TenantProviderOutage, TenantProviderUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -420,9 +421,16 @@ async def _authenticate_websocket_tenant(websocket: WebSocket) -> bool:
     try:
         tenant = await asyncio.to_thread(provider.lookup, api_key)
     except TenantProviderUnavailable:
-        await _fail_client_websocket(
-            websocket, status.WS_1011_INTERNAL_ERROR, "tenant provider unavailable"
-        )
+        tenants = getattr(get_config(), "tenants", None)
+        if tenants is not None and tenants.enforce_ownership:
+            # WM-40: the same outage, whichever of the two checks of the strict profile met it.
+            await _fail_client_websocket(
+                websocket, status.WS_1013_TRY_AGAIN_LATER, _KEY_CHECK_UNAVAILABLE
+            )
+        else:
+            await _fail_client_websocket(
+                websocket, status.WS_1011_INTERNAL_ERROR, "tenant provider unavailable"
+            )
         return False
 
     if tenant is None:
@@ -749,49 +757,128 @@ async def _relay_backend_messages(
 
 # Strict streams refresh against the identity endpoint, not its TTL cache.
 _PROXY_RECHECK_SECONDS = 30.0
-_PROXY_AUTH_TIMEOUT_SECONDS = 10.0
+# On top of [tenants] timeout_seconds, so that the provider's own timeout is what is reported.
+_PROXY_AUTH_TIMEOUT_MARGIN_SECONDS = 1.0
+
+_KEY_CHECK_UNAVAILABLE = "Tenant authentication service is temporarily unavailable."
+
+
+class _KeyCheck(Enum):
+    """What one check of an open connection's key came to (WM-40)."""
+
+    CONFIRMED = auto()
+    # The endpoint refused the key, or named someone else than the connection's owner.
+    REFUSED = auto()
+    # The endpoint could not be asked. Nothing is known against the key.
+    OUTAGE = auto()
+    # The endpoint answered, and the answer neither confirms the key nor refuses it.
+    UNCONFIRMED = auto()
 
 
 class _ProxyAuthorization:
-    def __init__(self, connection: Request | WebSocket) -> None:
+    def __init__(self, connection: Request | WebSocket, tenants: TenantsConfig) -> None:
         self.provider = getattr(connection.app.state, "tenant_provider", None)
         self.key = connection.headers.get(SANDBOX_API_KEY_HEADER)
         tenant = get_current_tenant()
         self.identity = (tenant.subject, tenant.namespace) if tenant else None
+        self.timeout = tenants.timeout_seconds + _PROXY_AUTH_TIMEOUT_MARGIN_SECONDS
+        self.outage_grace = tenants.proxy_stream_outage_grace_seconds
+        self.confirmed_at = float("-inf")
 
-    async def valid(self) -> bool:
+    async def check(self, max_age_seconds: float = 0.0) -> _KeyCheck:
+        """Ask whose the key is; an identity checked less than *max_age_seconds* ago will do."""
         refresh = getattr(self.provider, "lookup_fresh", None)
         if not callable(refresh) or not self.key or not self.identity or not self.identity[0]:
-            return False
+            return _KeyCheck.REFUSED
+        # A provider that cannot tell how old an identity is, is asked every time.
+        recent = getattr(self.provider, "lookup_recent", None)
+        if max_age_seconds > 0 and callable(recent):
+            lookup, args = recent, (self.key, max_age_seconds)
+        else:
+            lookup, args, max_age_seconds = refresh, (self.key,), 0.0
+        asked_at = anyio.current_time()
+        # No identity, key, provider response or upstream error enters logs.
         try:
-            with anyio.fail_after(_PROXY_AUTH_TIMEOUT_SECONDS):
-                tenant = await run_sync(refresh, self.key, abandon_on_cancel=True)
-            return isinstance(tenant, TenantEntry) and (tenant.subject, tenant.namespace) == self.identity
+            with anyio.fail_after(self.timeout):
+                tenant = await run_sync(lookup, *args, abandon_on_cancel=True)
+        except (TenantProviderOutage, TimeoutError):
+            return _KeyCheck.OUTAGE
         except Exception:
-            # No identity, key, provider response or upstream error enters logs.
-            return False
+            return _KeyCheck.UNCONFIRMED
+        if not isinstance(tenant, TenantEntry) or (tenant.subject, tenant.namespace) != self.identity:
+            return _KeyCheck.REFUSED
+        self.confirmed_at = asked_at - max_age_seconds
+        return _KeyCheck.CONFIRMED
 
     async def watch(self, cancel_scope: anyio.CancelScope, websocket: Optional[WebSocket] = None) -> None:
+        """End the stream once its key is refused, or has gone unconfirmed for too long.
+
+        An outage of the identity endpoint says nothing about the key, so the stream is kept
+        through one, up to the grace since the last check that confirmed the key. The checks
+        go on meanwhile, and the first refusal ends the stream like any other.
+        """
+        outage = False
         while True:
-            await anyio.sleep(_PROXY_RECHECK_SECONDS)
-            if not await self.valid():
-                if websocket is not None:
-                    with anyio.move_on_after(5, shield=True):
-                        try:
+            pause = _PROXY_RECHECK_SECONDS
+            if outage:
+                pause = min(pause, max(0.0, self.confirmed_at + self.outage_grace - anyio.current_time()))
+            await anyio.sleep(pause)
+            result = await self.check()
+            if result is _KeyCheck.CONFIRMED:
+                outage = False
+                continue
+            if (
+                result is _KeyCheck.OUTAGE
+                and anyio.current_time() < self.confirmed_at + self.outage_grace
+            ):
+                if not outage:
+                    logger.warning(
+                        "Key check unavailable; an open proxied stream is kept for up to "
+                        f"{self.outage_grace:g}s since its last confirmed check"
+                    )
+                outage = True
+                continue
+            logger.warning(f"Closing an open proxied stream: key check {result.name.lower()}")
+            if websocket is not None:
+                with anyio.move_on_after(5, shield=True):
+                    try:
+                        if result is _KeyCheck.REFUSED:
                             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-                        except Exception:
-                            pass
-                cancel_scope.cancel()
-                return
+                        else:
+                            await websocket.close(
+                                code=status.WS_1013_TRY_AGAIN_LATER, reason=_KEY_CHECK_UNAVAILABLE
+                            )
+                    except Exception:
+                        pass
+            cancel_scope.cancel()
+            return
 
 
 async def _strict_proxy_authorization(connection: Request | WebSocket) -> Optional[_ProxyAuthorization]:
+    """Check the key before a backend is resolved; None when ownership is not enforced.
+
+    Raises 401 for a refused key and 503 when the check cannot be made. An ordinary HTTP call
+    accepts an identity checked a few seconds ago; a WebSocket, which lives long, does not.
+    """
     tenants = getattr(get_config(), "tenants", None)
     if tenants is None or not tenants.enforce_ownership:
         return None
-    authorization = _ProxyAuthorization(connection)
-    if not await authorization.valid():
-        raise HTTPException(status_code=401, detail="Proxy authorization unavailable")
+    authorization = _ProxyAuthorization(connection, tenants)
+    is_websocket = isinstance(connection, WebSocket)
+    result = await authorization.check(0.0 if is_websocket else tenants.proxy_identity_max_age_seconds)
+    if result is _KeyCheck.REFUSED:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": "INVALID_API_KEY",
+                "message": "Authentication credentials are invalid. Check your API key and try again.",
+            },
+        )
+    if result is not _KeyCheck.CONFIRMED:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "TENANT_PROVIDER_UNAVAILABLE", "message": _KEY_CHECK_UNAVAILABLE},
+        )
     return authorization
 
 
@@ -805,8 +892,13 @@ async def _proxy_websocket_request(
         return
     try:
         authorization = await _strict_proxy_authorization(websocket)
-    except HTTPException:
-        await _fail_client_websocket(websocket, status.WS_1008_POLICY_VIOLATION)
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
+            await _fail_client_websocket(
+                websocket, status.WS_1013_TRY_AGAIN_LATER, _KEY_CHECK_UNAVAILABLE
+            )
+        else:
+            await _fail_client_websocket(websocket, status.WS_1008_POLICY_VIOLATION)
         return
 
     if _leaves_the_proxied_port(full_path):

@@ -1871,15 +1871,32 @@ def test_strict_websocket_closes_idle_connection_after_revocation(client, auth_h
         assert denied.value.code == 1008
 
 
+def _strict_tenants(**settings):
+    from opensandbox_server.config import TenantsConfig
+    return TenantsConfig(provider='http', endpoint='http://identity.invalid', enforce_ownership=True,
+                         max_stale_seconds=0, **settings)
+
+
 @pytest.mark.asyncio
-async def test_strict_idle_http_stream_releases_backend_on_revocation(monkeypatch):
+@pytest.mark.parametrize('ended_by', ['refusal', 'outage past its grace'])
+async def test_strict_idle_http_stream_releases_backend_when_the_key_is_not_confirmed(monkeypatch, ended_by):
     from opensandbox_server.tenants.context import set_current_tenant
     from opensandbox_server.tenants.models import TenantEntry
-    set_current_tenant(TenantEntry(name='owner', namespace='stage', subject='owner'))
+    from opensandbox_server.tenants.provider import TenantProviderOutage
+    owner = TenantEntry(name='owner', namespace='stage', subject='owner')
+    set_current_tenant(owner)
+    checks = []
+    def refresh(key):
+        checks.append(key)
+        if len(checks) == 1:
+            return owner
+        if ended_by == 'refusal':
+            return None
+        raise TenantProviderOutage('private upstream detail')
     connection = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
-        tenant_provider=SimpleNamespace(lookup_fresh=lambda key: None))),
+        tenant_provider=SimpleNamespace(lookup_fresh=refresh))),
         headers={SANDBOX_API_KEY_HEADER: 'synthetic'})
-    authorization = proxy_api._ProxyAuthorization(connection)
+    authorization = proxy_api._ProxyAuthorization(connection, _strict_tenants(proxy_stream_outage_grace_seconds=0.2))
     monkeypatch.setattr(proxy_api, '_PROXY_RECHECK_SECONDS', 0.01)
     backend = _BlockingStreamingResponse()
     response = proxy_api._ProxyStreamingResponse(backend, status_code=200, raw_headers=[], authorization=authorization)
@@ -1887,20 +1904,26 @@ async def test_strict_idle_http_stream_releases_backend_on_revocation(monkeypatc
         await asyncio.Future()
     async def send(message):
         pass
-    await asyncio.wait_for(response({'type': 'http', 'asgi': {'spec_version': '2.4'}}, receive, send), timeout=1)
+    await asyncio.wait_for(response({'type': 'http', 'asgi': {'spec_version': '2.4'}}, receive, send), timeout=10)
     assert backend.body_started.is_set()
     assert backend.aclose_called
+    assert len(checks) >= 2
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('result', ['revoked', 'subject', 'namespace', 'unavailable', 'valid'])
-async def test_stream_authorization_rechecks_identity_fail_closed(monkeypatch, result):
+@pytest.mark.parametrize('result, expected', [
+    ('revoked', 'REFUSED'), ('subject', 'REFUSED'), ('namespace', 'REFUSED'),
+    ('outage', 'OUTAGE'), ('unavailable', 'UNCONFIRMED'), ('valid', 'CONFIRMED'),
+])
+async def test_stream_authorization_rechecks_identity_fail_closed(monkeypatch, result, expected):
     from opensandbox_server.tenants.context import set_current_tenant
     from opensandbox_server.tenants.models import TenantEntry
-    from opensandbox_server.tenants.provider import TenantProviderUnavailable
+    from opensandbox_server.tenants.provider import TenantProviderOutage, TenantProviderUnavailable
     original = TenantEntry(name='owner', namespace='stage', subject='owner')
     set_current_tenant(original)
     def refresh(key):
+        if result == 'outage':
+            raise TenantProviderOutage('private upstream detail')
         if result == 'unavailable':
             raise TenantProviderUnavailable('private upstream detail')
         if result == 'revoked':
@@ -1909,7 +1932,8 @@ async def test_stream_authorization_rechecks_identity_fail_closed(monkeypatch, r
                            subject='different' if result == 'subject' else 'owner')
     connection = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
         tenant_provider=SimpleNamespace(lookup_fresh=refresh))), headers={SANDBOX_API_KEY_HEADER: 'synthetic'})
-    assert await proxy_api._ProxyAuthorization(connection).valid() is (result == 'valid')
+    authorization = proxy_api._ProxyAuthorization(connection, _strict_tenants())
+    assert (await authorization.check()).name == expected
 
 
 @pytest.mark.asyncio
@@ -1936,9 +1960,11 @@ async def test_stream_authorization_timeout_is_bounded(monkeypatch):
     # at 0.01 s that happened on the Windows runner, where the timer ticks every ~15 ms --
     # the refresh never started, so it never ended. 0.2 s keeps the bound under test far
     # below the 5 s the refresh would block for.
-    monkeypatch.setattr(proxy_api, '_PROXY_AUTH_TIMEOUT_SECONDS', 0.2)
+    monkeypatch.setattr(proxy_api, '_PROXY_AUTH_TIMEOUT_MARGIN_SECONDS', 0.1)
+    authorization = proxy_api._ProxyAuthorization(connection, _strict_tenants(timeout_seconds=0.1))
     try:
-        assert not await asyncio.wait_for(proxy_api._ProxyAuthorization(connection).valid(), timeout=2)
+        result = await asyncio.wait_for(authorization.check(), timeout=2)
+        assert result is proxy_api._KeyCheck.OUTAGE
         # The timeout cut off a refresh that was running, not one that never began.
         assert started.is_set()
         assert not ended.is_set()

@@ -72,3 +72,11 @@ class TenantProvider(Protocol):
 
 class TenantProviderUnavailable(Exception):
     """Raised when a provider cannot serve lookups (e.g. remote unreachable + cache expired)."""
+
+
+class TenantProviderOutage(TenantProviderUnavailable):
+    """The remote gave no answer about the key: unreachable, timed out, or failing (WM-40).
+
+    Only this is worth waiting out. An answer that does not confirm the key -- another
+    status, a malformed document, no subject -- stays a plain TenantProviderUnavailable.
+    """

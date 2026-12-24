@@ -595,7 +595,7 @@ copy kubernetes/internal/controller/batchsandbox_status_stale_view_test.go
 # client and only upstream symbols, so on upstream they compile and fail on what the pool
 # creates and deletes.
 copy kubernetes/internal/controller/pool_terminal_pods_test.go
-# Python: WM-2, WM-4, WM-8, WM-10, WM-11, WM-13, WM-14, WM-15, WM-16, WM-18, WM-19, WM-21, WM-23, WM-24, WM-25, WM-29, WM-30, WM-36, WM-39.
+# Python: WM-2, WM-4, WM-8, WM-10, WM-11, WM-13, WM-14, WM-15, WM-16, WM-18, WM-19, WM-21, WM-23, WM-24, WM-25, WM-29, WM-30, WM-36, WM-39, WM-40.
 copy server/tests/test_validators.py
 copy server/tests/test_config.py
 copy server/tests/test_runtime_resolver.py
@@ -635,6 +635,10 @@ copy server/tests/k8s/test_wm36_failed_create_home_behaviour.py
 # WM-39: the readiness probe's one client and its pauses, in virtual time. Upstream asks execd
 # nothing, so no client is built and no pause is seen.
 copy server/tests/k8s/test_wm39_probe_client_behaviour.py
+# WM-40: the strict profile through the middleware, the proxy routes and the HTTP provider, with
+# the identity endpoint behind an httpx transport. Upstream ignores enforce_ownership: it lets
+# another person's key in and never asks again.
+copy server/tests/test_wm40_key_check_outage_behaviour.py
 # WM-31: under external enforcement the export leaves the system store alone, with upstream
 # symbols only. Upstream adds the CA to the store first and fails there (unprivileged).
 copy components/egress/pkg/mitmproxy/system_trust_wm31_test.go

@@ -1667,7 +1667,34 @@ class TenantsConfig(BaseModel):
     timeout_seconds: float = Field(
         default=5.0,
         gt=0,
-        description="HTTP request timeout in seconds.",
+        description=(
+            "HTTP request timeout in seconds. Also bounds the proxy's own key check under "
+            "enforce_ownership."
+        ),
+    )
+    proxy_identity_max_age_seconds: float = Field(
+        default=5.0,
+        ge=0,
+        le=30,
+        description=(
+            "WM-40: under enforce_ownership, a proxied HTTP call accepts an identity the "
+            "endpoint confirmed less than this many seconds ago instead of asking again. A "
+            "refused key is served for no longer than this. 0 asks for every call. Opening a "
+            "WebSocket always asks."
+        ),
+    )
+    proxy_stream_outage_grace_seconds: float = Field(
+        default=180.0,
+        ge=0,
+        le=3600,
+        description=(
+            "WM-40: under enforce_ownership, how long an open proxied stream is kept while "
+            "the endpoint cannot be asked, counted from the last check that confirmed the "
+            "key. The stream ends, a WebSocket with 1013, at the first failed check that "
+            "finishes after that. Checks are 30 s apart, so a value under about 30 acts as 0: "
+            "the first check that cannot be made ends the stream. A refused key ends it at "
+            "once whatever this says."
+        ),
     )
     auth_header: Optional[str] = Field(
         default=None,
