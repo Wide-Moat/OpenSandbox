@@ -107,7 +107,9 @@ auth_token = "bearer-token-here"
 | `provider` | `"file"` | `"file"` or `"http"` |
 | `endpoint` | — | Required for HTTP. URL the server GETs to resolve a key. |
 | `max_stale_seconds` | `300.0` | Max seconds to serve stale cache when endpoint is unreachable. |
-| `timeout_seconds` | `5.0` | HTTP request timeout. |
+| `timeout_seconds` | `5.0` | HTTP request timeout. Also bounds the proxy's own key check in the [authenticated ownership profile](#ongoing-proxy-authorization). |
+| `proxy_identity_max_age_seconds` | `5.0` | Authenticated ownership profile only. How old a confirmed identity a proxied HTTP call accepts instead of asking again; 0 to 30, 0 asks for every call. |
+| `proxy_stream_outage_grace_seconds` | `180.0` | Authenticated ownership profile only. How long an open proxied stream is kept while the endpoint cannot be asked, counted from the last check that confirmed the key; 0 to 3600. Streams are checked every 30 seconds, so a value under about 30 acts as 0. See [when a stream ends](#ongoing-proxy-authorization). |
 | `auth_header` | — | Optional header name for provider-level auth. |
 | `auth_token` | — | Optional token value for that header. Prefer the environment variable below. |
 
@@ -305,7 +307,8 @@ Pool management routes (`/pools`) currently operate in the server's configured d
 | Server exits: "Remove server.api_key from server.toml" | Both `server.api_key` and `[tenants]` present | Remove `api_key` from `[server]` section |
 | Server exits: namespace not found | Tenant namespace doesn't exist | `kubectl create namespace <ns>` before starting server |
 | 401 on valid key after config change | Hot-reload hasn't picked up change yet | Wait 2s (file) or TTL seconds (HTTP) |
-| 503 TENANT_PROVIDER_UNAVAILABLE | HTTP endpoint unreachable and cache expired past `max_stale_seconds` | Fix endpoint connectivity; increase `max_stale_seconds` |
+| 503 TENANT_PROVIDER_UNAVAILABLE | HTTP endpoint unreachable and cache expired past `max_stale_seconds`. Authenticated ownership profile: the endpoint could not be asked, or it answered without confirming the key or refusing it (another status, not JSON, no subject) | Fix endpoint connectivity, or what the endpoint answers. Increase `max_stale_seconds` only without the ownership profile, which requires it to be 0 |
+| WebSocket closed with 1013 | Authenticated ownership profile: the endpoint could not be asked when the socket was opened, or still could not once `proxy_stream_outage_grace_seconds` was over; or it answered, but neither confirmed the key nor refused it (another status, not JSON, no subject) | Fix endpoint connectivity, or what the endpoint answers; clients should reconnect |
 | Duplicate api_key error at startup | Same key assigned to multiple tenants | Ensure each key is unique across all tenants |
 
 ## Authenticated ownership profile
@@ -367,12 +370,34 @@ The default legacy profile remains unchanged. Rollback must preserve the ownersh
 
 ### Ongoing proxy authorization
 
-In the authenticated ownership profile, HTTP and WebSocket proxies refresh the
+In the authenticated ownership profile, HTTP and WebSocket proxies check the
 key identity before opening the backend connection and every 30 seconds while
-streaming, including idle streams. These checks bypass the provider TTL cache
-and stale fallback. A missing identity, changed subject or namespace, refresh
-failure, or a lookup exceeding 10 seconds terminates the transport. WebSocket
-clients receive policy close code 1008 when the connection can still send it.
+streaming, including idle streams. These checks bypass the provider's stale
+fallback and, with one exception, its TTL cache: an HTTP call accepts an
+identity the endpoint confirmed less than `proxy_identity_max_age_seconds` ago
+(or less than the endpoint's own `ttl`, when that is shorter). The age counts
+from the check and is not renewed by use, so a revoked key is served for no
+longer than that. Opening a WebSocket always asks.
+
+A key that was refused and a check that could not be made are answered
+differently:
+
+| Check | HTTP call | Opening a WebSocket | Open stream |
+|---|---|---|---|
+| Refused: `401` from the endpoint, or another subject or namespace | `401 INVALID_API_KEY` | close `1008` | ended at once, WebSocket `1008` |
+| Outage: unreachable, timed out, `5xx`, `408` or `429` | `503 TENANT_PROVIDER_UNAVAILABLE` | close `1013` | kept for `proxy_stream_outage_grace_seconds`, as described below, then ended, WebSocket `1013` |
+| Any other answer: another status, not JSON, no subject | `503 TENANT_PROVIDER_UNAVAILABLE` | close `1013` | ended at once, WebSocket `1013` |
+
+A check is given `timeout_seconds` and one second more. Checks of an open stream
+go on during an outage, so a key revoked meanwhile ends the stream at the first
+check the endpoint answers again.
+
+`proxy_stream_outage_grace_seconds` counts from the last check that confirmed the
+key, and the stream ends at the first failed check that finishes after it. That
+check begins no later than the end of the grace or 30 seconds after the previous
+check, whichever comes last. So a grace under about 30 seconds acts as 0: the
+stream ends at the first check that cannot be made.
+
 HTTP responses already in progress terminate; their already-sent status cannot
 be replaced with an authentication error. Clients must treat a truncated stream
 as incomplete rather than a successful command result.

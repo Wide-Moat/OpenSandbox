@@ -52,7 +52,7 @@ from typing import Callable, Dict, List, Optional
 import httpx
 
 from opensandbox_server.tenants.models import TenantEntry
-from opensandbox_server.tenants.provider import TenantProviderUnavailable
+from opensandbox_server.tenants.provider import TenantProviderOutage, TenantProviderUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -183,7 +183,24 @@ class HTTPTenantProvider:
         except Exception as exc:
             with self._lock:
                 self._cache.pop(api_key, None)
-            raise TenantProviderUnavailable("Fresh tenant authorization unavailable") from exc
+            kind = TenantProviderOutage if _is_outage(exc) else TenantProviderUnavailable
+            raise kind("Fresh tenant authorization unavailable") from exc
+
+    def lookup_recent(self, api_key: str, max_age_seconds: float) -> Optional[TenantEntry]:
+        """The identity as checked less than *max_age_seconds* ago, or as checked now (WM-40).
+
+        The age counts from when the endpoint was asked, whoever asked, and using an entry
+        does not renew it, so a refused key is answered for no longer than that. A shorter
+        TTL from the endpoint still wins, and a refusal seen by any check drops the entry.
+        """
+        with self._lock:
+            cached = self._cache.get(api_key)
+        if (
+            cached is not None
+            and self._clock() - cached.fetched_at < min(max_age_seconds, cached.ttl)
+        ):
+            return cached.tenant
+        return self.lookup_fresh(api_key)
 
     def list_tenants(self) -> List[TenantEntry]:
         with self._lock:
@@ -238,7 +255,7 @@ class HTTPTenantProvider:
             # means we do not know the answer, which is unavailable, not a hit.
             completed = flight.wait(timeout=self._config.timeout_seconds)
             if not completed:
-                raise TenantProviderUnavailable(
+                raise TenantProviderOutage(
                     "Timed out waiting for in-flight tenant lookup"
                 )
             if flight.error is not None:
@@ -350,6 +367,13 @@ def _coerce_subject(raw: object, required: bool) -> Optional[str]:
     if not raw.strip():
         raise TenantProviderUnavailable("HTTP tenant endpoint returned a blank subject")
     return raw
+
+
+def _is_outage(exc: Exception) -> bool:
+    """True when *exc* means the endpoint said nothing about the key (WM-40)."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code >= 500 or exc.response.status_code in (408, 429)
+    return isinstance(exc, (TenantProviderOutage, httpx.TransportError))
 
 
 class _Unauthorized(Exception):
