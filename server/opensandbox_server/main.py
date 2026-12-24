@@ -32,6 +32,7 @@ from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp
 
 from opensandbox_server.config import load_config
+from opensandbox_server.http_cookies import no_cookies
 from opensandbox_server.integrations.renew_intent import start_renew_intent_consumer
 from opensandbox_server.logging_config import configure_logging
 from opensandbox_server.startup_guard import api_key_confirm
@@ -153,7 +154,7 @@ async def lifespan(app: FastAPI):
 
     current_default_thread_limiter().total_tokens = app_config.server.thread_pool_size
 
-    app.state.http_client = httpx.AsyncClient(timeout=180.0)
+    app.state.http_client = httpx.AsyncClient(timeout=180.0, cookies=no_cookies())
 
     try:
         docker_client = None
