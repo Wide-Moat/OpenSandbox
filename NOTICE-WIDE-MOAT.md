@@ -92,12 +92,37 @@ symbol is missing, and goes green the moment one exists with nothing behind it �
 test reaches the behaviour by another route: a literal variable name,
 `inspect.signature`, `dataclasses.fields`, or reflection.
 
+## The warm pool: what upstream has and what is ours
+
+Read this before moving the pool to a new base. Checked 2026-12-24 against upstream's `main`
+at `15e6e057c` (after `release-1.3.2-rc.2`).
+
+Upstream's pool does, without us:
+
+- keep a buffer of pods and hand one to a `BatchSandbox` with `poolRef`;
+- choose the pool itself (`poolassign`) by image, resources, node and label selector and free
+  capacity;
+- replace pool pods that finished, with the rules of WM-37 (#2658). Drop WM-37 on a base that
+  has it.
+
+It still refuses `networkPolicy`, `credentialProxy`, `secureAccess` and `volumes` together
+with `poolRef`, and an explicit `poolRef` ignores the image the request names without saying
+so. So these are still needed for a pool that serves people:
+
+| id | what our code adds |
+|---|---|
+| WM-26, WM-27 | what makes a pod that started before its owner was known safe to claim: one runtime init only, and an egress token of its own |
+| WM-29 | the pool rendered from the cold create, and the claim: policy, vault, home and execd token per person |
+| WM-33 | no claim on an empty pool |
+| WM-35 | a paced refill |
+| WM-37 | dead pods replaced, until the base has upstream's |
+| WM-38 | a pool switched off in configuration is removed |
+
+The pool is an option, off by default (`[warm_pool] enabled`). WM-29, WM-33, WM-35 and WM-38
+live in `server/…/services/k8s/warm_pool.py` and its callers; WM-37 is in the controller.
+
 ## Deliberately not carried
 
-- **Warm-pool changes.** We do not run a pool in this deployment. Upstream has since
-  added `poolassign` with an image predicate, which covers most of what we would have
-  needed; the remaining gap — an explicit `poolRef` silently ignoring the requested image
-  — belongs upstream as an issue, not as a patch here.
 - **Chart RBAC and namespace gates.** Those were artefacts of a different deployment tool.
   ArgoCD applies cluster RBAC, and the namespace is set with `namespaceOverride`, which is
   configuration rather than a change.
