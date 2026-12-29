@@ -953,8 +953,10 @@ class KubernetesSandboxService(K8sDiagnosticsMixin, SandboxService, ExtensionSer
         ``get``): the ownership pre-pass cannot run, and silently mounting a
         PVC labeled as managed by another sandbox would expose this sandbox
         to the owner's cleanup. Grant ``get`` on ``persistentvolumeclaims``
-        — the stock Helm chart does so by default. A 403 on ``create`` for
-        an opted-in PVC still degrades to a warning (the kubelet will fail
+        — the stock Helm chart does so by default. A 403 on ``create`` that
+        names an exceeded quota is raised as ``K8S_QUOTA_EXCEEDED`` (WM-42).
+        Any other 403 there, a missing permission, is a 503 for an owned volume
+        and without an owner still degrades to a warning (the kubelet will fail
         scheduling if the PVC truly doesn't exist).
         """
         from kubernetes.client import V1PersistentVolumeClaim, V1ObjectMeta
@@ -1173,6 +1175,10 @@ class KubernetesSandboxService(K8sDiagnosticsMixin, SandboxService, ExtensionSer
                     # Don't add to managed_pvcs — whoever created it owns it.
                     logger.info(f"PVC '{claim_name}' was created concurrently, proceeding")
                 elif e.status == 403:
+                    # WM-42: no room for the volume is not a missing permission.
+                    quota_error_message = _quota_rejection_message(e)
+                    if quota_error_message:
+                        raise _build_quota_exceeded_error(quota_error_message) from e
                     if subject is not None:
                         raise HTTPException(status_code=503, detail="Cannot provision an owned volume") from e
                     logger.warning(
