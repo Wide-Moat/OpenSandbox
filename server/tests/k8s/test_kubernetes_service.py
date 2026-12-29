@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import json
 import pytest
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
@@ -1735,6 +1736,47 @@ class TestEnsurePvcVolumes:
         labels = body.metadata.labels or {}
         assert SANDBOX_MANAGED_VOLUMES_LABEL not in labels
         assert SANDBOX_ID_LABEL not in labels
+
+    @pytest.mark.parametrize(
+        "message, answer",
+        [
+            ('persistentvolumeclaims "home" is forbidden: exceeded quota: homes', 403),
+            ('persistentvolumeclaims "home" is forbidden: User "x" cannot create resource', 503),
+        ],
+        ids=["over quota", "not permitted"],
+    )
+    def test_refused_owned_pvc_tells_quota_from_permission(self, k8s_service, message, answer):
+        # WM-42: an owned volume is never gone on without, but only one of the two is an outage.
+        from kubernetes.client import ApiException
+
+        refused = ApiException(status=403, reason="Forbidden")
+        refused.body = json.dumps({"message": message})
+        k8s_service.k8s_client.get_pvc.return_value = None
+        k8s_service.k8s_client.create_pvc.side_effect = refused
+
+        with patch.object(k8s_service, "_required_owner", return_value="person-1"):
+            with pytest.raises(HTTPException) as exc_info:
+                k8s_service._ensure_pvc_volumes(
+                    [self._make_volume("home", delete_on_sandbox_termination=False)],
+                    sandbox_id="sandbox-xyz",
+                )
+
+        assert exc_info.value.status_code == answer
+
+    def test_unpermitted_pvc_without_an_owner_is_gone_on_without(self, k8s_service):
+        # WM-42 leaves this as it was: the claim may have been made by hand.
+        from kubernetes.client import ApiException
+
+        refused = ApiException(status=403, reason="Forbidden")
+        refused.body = json.dumps({"message": 'User "x" cannot create resource'})
+        k8s_service.k8s_client.get_pvc.return_value = None
+        k8s_service.k8s_client.create_pvc.side_effect = refused
+
+        made = k8s_service._ensure_pvc_volumes(
+            [self._make_volume("home")], sandbox_id="sandbox-xyz"
+        )
+
+        assert made == []
 
     def test_existing_pvc_is_not_labeled_or_modified(self, k8s_service):
         # Pre-existing PVC: get returns non-None, create must not be called.

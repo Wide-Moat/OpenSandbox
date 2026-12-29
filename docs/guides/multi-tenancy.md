@@ -191,10 +191,11 @@ When the namespace quota is exhausted, `POST /v1/sandboxes` fails fast with `403
 
 - **Count quotas** (`count/sandboxes.agents.x-k8s.io`): the Sandbox create is rejected by Kubernetes admission immediately.
 - **Compute quotas** (`requests.cpu`, `requests.memory`, `pods`): the Sandbox is created, but its Pod cannot be admitted; the server surfaces the rejection from the workload status (`ReconcilerError`) as soon as the controller records it (typically within a second).
+- **Storage quotas** (`persistentvolumeclaims`, `requests.storage`): a volume the create would make (`createIfNotExists`) is rejected immediately, and no Sandbox is created.
 
 The response body uses the standard `ErrorResponse` shape, and `message` carries the Kubernetes admission details, e.g. `exceeded quota: tenant-quota, requested: requests.cpu=1, used: requests.cpu=8, limited: requests.cpu=8`. SDK clients surface this as a typed error with HTTP status 403. Raise the quota or free capacity, then retry — no server restart is needed.
 
-This fail-fast contract currently applies to the `agent-sandbox` workload provider (`[kubernetes] workload_provider = "agent-sandbox"`). With the default `batchsandbox` provider, the controller does not yet propagate admission rejections onto the CR status, so quota exhaustion still waits for the sandbox creation timeout and returns `KUBERNETES::POD_READY_TIMEOUT`.
+Without a pool, the default `batchsandbox` provider answers compute and storage quotas the same way; a Pod's rejection it reads from the controller's `FailedCreate` event, within a few seconds. The count quota above is for the `agent-sandbox` provider's objects.
 
 ### 3. LimitRange (recommended)
 
