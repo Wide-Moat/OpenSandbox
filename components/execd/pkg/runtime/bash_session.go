@@ -276,7 +276,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	if err != nil {
 		_ = stdoutR.Close()
 		_ = stdoutW.Close()
-		log.Error("bash session: start %s: %v (command: %q)", shell, err, log.SanitizeCommand(request.Code))
+		log.Error("bash session: start %s: %v (id=%s bytes=%d)", shell, err, s.config.Session, len(request.Code))
 		return fmt.Errorf("start %s: %w", shell, err)
 	}
 	// The child holds its own copy of the write end; closing ours lets the
@@ -328,12 +328,12 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	waitErr := mp.Wait()
 
 	if scanErr != nil {
-		log.Error("bash session: read stdout: %v (command: %q)", scanErr, log.SanitizeCommand(request.Code))
+		log.Error("bash session: read stdout: %v (id=%s bytes=%d)", scanErr, s.config.Session, len(request.Code))
 		return fmt.Errorf("read stdout: %w", scanErr)
 	}
 
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		log.Error("bash session: timeout after %s (command: %q)", wait, log.SanitizeCommand(request.Code))
+		log.Error("bash session: timeout after %s (id=%s bytes=%d)", wait, s.config.Session, len(request.Code))
 		return fmt.Errorf("timeout after %s", wait)
 	}
 
@@ -354,7 +354,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 
 	var exitCodeErr exitCoder
 	if waitErr != nil && !errors.As(waitErr, &exitCodeErr) {
-		log.Error("bash session: wait: %v (command: %q)", waitErr, log.SanitizeCommand(request.Code))
+		log.Error("bash session: wait: %v (id=%s bytes=%d)", waitErr, s.config.Session, len(request.Code))
 		return waitErr
 	}
 
@@ -375,7 +375,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 				Traceback: []string{errMsg},
 			})
 		}
-		log.Error("bash session: command error: %s (command: %q)", errMsg, log.SanitizeCommand(request.Code))
+		log.Error("bash session: command error: %s (id=%s bytes=%d)", errMsg, s.config.Session, len(request.Code))
 		return nil
 	}
 
