@@ -55,6 +55,16 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
 
 WORKDIR /app
 
+# Wide Moat: Debian's published fixes, which the base tag does not carry (Python 3.10 images are no longer
+# rebuilt). VERSION is the commit that wm-ci passes: it makes the layer run again instead of coming from the
+# build cache. The base interpreter's setuptools goes: the server runs from /app/.venv, and what setuptools
+# vendors (jaraco.context, wheel) has published fixes of its own.
+ARG VERSION
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && /usr/local/bin/python -m pip uninstall -y setuptools
+
 COPY --from=builder /app/.venv /app/.venv
 COPY --from=builder /app/opensandbox_server /app/opensandbox_server
 COPY --from=builder /app/opensandbox_server/examples/example.config.k8s.toml /etc/opensandbox/config.toml
