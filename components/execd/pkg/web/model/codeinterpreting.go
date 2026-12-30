@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/go-playground/validator/v10"
@@ -145,11 +146,18 @@ func (s ServerStreamEvent) ToJSON() []byte {
 	return bytes
 }
 
-// Summary renders a lightweight, log-friendly string without JSON.
+// Summary renders a lightweight string for execd's own log: lengths, never the
+// text of an event, which is what a person ran or what it printed. An init
+// event's text is the session or context id and a status event's is the kernel
+// state; both are logged, so that later lines can be tied to the caller's.
 func (s ServerStreamEvent) Summary() string {
 	parts := []string{fmt.Sprintf("type=%s", s.Type)}
-	if s.Text != "" {
-		parts = append(parts, fmt.Sprintf("text=%s", truncateString(s.Text, 100)))
+	switch {
+	case s.Text == "":
+	case s.Type == StreamEventTypeInit || s.Type == StreamEventTypeStatus:
+		parts = append(parts, "text="+s.Text)
+	default:
+		parts = append(parts, fmt.Sprintf("text_bytes=%d", len(s.Text)))
 	}
 	if s.ExecutionTime > 0 {
 		parts = append(parts, fmt.Sprintf("elapsed_ms=%d", s.ExecutionTime))
@@ -162,14 +170,13 @@ func (s ServerStreamEvent) Summary() string {
 		if errLabel == "" {
 			errLabel = "error"
 		}
-		parts = append(parts, fmt.Sprintf("error=%s: %s", errLabel, truncateString(s.Error.EValue, 80)))
+		// A command's exit code is logged as it is; anything else can quote what
+		// was run, digits included.
+		if _, err := strconv.Atoi(s.Error.EValue); err == nil && s.Error.EName == "CommandExecError" {
+			parts = append(parts, fmt.Sprintf("error=%s: %s", errLabel, s.Error.EValue))
+		} else {
+			parts = append(parts, fmt.Sprintf("error=%s evalue_bytes=%d", errLabel, len(s.Error.EValue)))
+		}
 	}
 	return strings.Join(parts, " ")
-}
-
-func truncateString(value string, maxCount int) string {
-	if maxCount <= 0 || len(value) <= maxCount {
-		return value
-	}
-	return value[:maxCount] + "..."
 }

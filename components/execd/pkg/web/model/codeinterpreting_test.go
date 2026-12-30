@@ -167,10 +167,10 @@ func TestServerStreamEventSummary(t *testing.T) {
 				Text:           "hello",
 				ExecutionCount: 2,
 			},
-			contains: []string{"type=stdout", "text=hello"},
+			contains: []string{"type=stdout", "text_bytes=5"},
 		},
 		{
-			name: "truncated text and error",
+			name: "long text and error",
 			event: ServerStreamEvent{
 				Type:  StreamEventTypeError,
 				Text:  longText,
@@ -178,8 +178,8 @@ func TestServerStreamEventSummary(t *testing.T) {
 			},
 			contains: []string{
 				"type=error",
-				"text=" + strings.Repeat("a", 100) + "...",
-				"error=ValueError: boom",
+				"text_bytes=120",
+				"error=ValueError evalue_bytes=4",
 			},
 		},
 	}

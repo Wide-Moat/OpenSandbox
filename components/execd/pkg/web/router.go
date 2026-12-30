@@ -283,7 +283,8 @@ func runtimeInitGate() gin.HandlerFunc {
 
 func logMiddleware() gin.HandlerFunc {
 	return func(ctx *gin.Context) {
-		log.Info("http: %s %s", ctx.Request.Method, ctx.Request.URL.String())
+		// The path only: a query carries file paths, search words and the like.
+		log.Info("http: %s %s", ctx.Request.Method, ctx.Request.URL.EscapedPath())
 		ctx.Next()
 	}
 }

@@ -670,7 +670,7 @@ func launchEntrypoint(args []string) (*managedProcess, error) {
 	if err != nil {
 		return nil, fmt.Errorf("start user entrypoint %q: %w", args[0], err)
 	}
-	log.Info("init: user entrypoint started pid=%d argv=%v", mp.pid(), args)
+	log.Info("init: user entrypoint started pid=%d args=%d", mp.pid(), len(args))
 	return mp, nil
 }
 

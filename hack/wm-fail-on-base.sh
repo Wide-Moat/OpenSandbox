@@ -653,6 +653,12 @@ copy components/egress/pkg/mitmproxy/system_trust_wm31_test.go
 copy components/egress/policy_server_listen_wm34_test.go
 # WM-21: the credential proxy addon's own tests, run against upstream's system.py.
 copy components/egress/tests/test_mitmscripts_system.py
+# WM-43: what execd writes to its own log for a command, a bash session, the entrypoint and a
+# stream event, read back through EXECD_LOG_FILE; upstream symbols only, and it writes the text.
+copy components/execd/pkg/runtime/wm43_command_log_test.go
+copy components/execd/pkg/runtime/wm43_entrypoint_log_linux_test.go
+copy components/execd/pkg/web/model/wm43_summary_test.go
+copy components/execd/pkg/web/wm43_request_log_test.go
 
 # Module and package of a Go test file, from the nearest go.mod above it.
 go_package() { # <path> -> "<module dir> <package>"
